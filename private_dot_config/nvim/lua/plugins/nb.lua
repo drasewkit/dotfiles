@@ -170,8 +170,12 @@ local function link_item()
         local link
         if item.is_image then
           link = string.format("![%s](%s)", item.name, item.name)
-        elseif item.folder ~= "" then
-          link = string.format("[[%s/%s]]", item.folder, item.name)
+        elseif item.folder ~= "" and item.file then
+          -- フォルダ内は `[[フォルダ/ファイル名.md]]`。nb はタイトルだけでは
+          -- フォルダ内を探さず、marksman は `[[フォルダ/タイトル]]` を解決できない
+          -- ため、両方が解決できるこの形にする。
+          link = string.format("[[%s/%s]]", item.folder,
+                               vim.fn.fnamemodify(item.file, ":t"))
         else
           link = string.format("[[%s]]", item.name)
         end
