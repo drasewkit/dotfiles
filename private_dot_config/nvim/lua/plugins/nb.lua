@@ -47,12 +47,37 @@ local function pick_notes()
           end)
         end
       end,
+      -- 別のフォルダへ移す（空入力でノートブック直下へ）
+      move_note = function(picker)
+        local item = picker:current()
+        if not item then
+          return
+        end
+        vim.ui.input({
+          prompt = "Move \"" .. item.name .. "\" to folder (empty = top): ",
+          default = item.folder ~= "" and (item.folder .. "/") or "",
+          completion = "customlist,v:lua.require'config.nb'.complete_folder",
+        }, function(folder)
+          if folder == nil then
+            return
+          end
+          if nb.move_note(item.note_id, folder) then
+            vim.notify("Moved: " .. item.name, vim.log.levels.INFO)
+            picker:close()
+            pick_notes()
+          else
+            vim.notify("Failed to move", vim.log.levels.ERROR)
+          end
+        end)
+      end,
     },
     win = {
       input = {
         keys = {
           ["<C-d>"] = { "delete_note", mode = { "n", "i" },
                         desc = "Delete note" },
+          ["<M-m>"] = { "move_note", mode = { "n", "i" },
+                        desc = "Move note to folder" },
         },
       },
     },
@@ -71,8 +96,14 @@ end
 
 local function add_note()
   local nb = require("config.nb")
-  vim.ui.input({ prompt = "Note title (empty for timestamp): " },
-    function(title)
+  -- `フォルダ/タイトル` でフォルダの中に作る（Tab でフォルダを補完）
+  vim.ui.input({
+    prompt = "Note title (folder/title ok, empty for timestamp): ",
+    completion = "customlist,v:lua.require'config.nb'.complete_folder",
+  }, function(title)
+      if title == nil then
+        return
+      end
       local note_id = nb.add_note(title)
       if note_id then
         local path = nb.get_note_path(note_id)
@@ -139,6 +170,8 @@ local function link_item()
         local link
         if item.is_image then
           link = string.format("![%s](%s)", item.name, item.name)
+        elseif item.folder ~= "" then
+          link = string.format("[[%s/%s]]", item.folder, item.name)
         else
           link = string.format("[[%s]]", item.name)
         end

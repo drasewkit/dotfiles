@@ -35,42 +35,53 @@ function M.run_cmd(args)
   return output
 end
 
+-- `nb list` の 1 行を解釈する。id はフォルダ内だと `notes/2` の形。
+-- フォルダの行は `[2] 📂 notes`、画像は `[3] 🌄 foo.png`。
 function M.parse_list_item(line)
-  local note_id = line:match("^%[(.-)%]")
+  local note_id, rest = line:match("^%[(.-)%]%s*(.+)$")
   if not note_id then
     return nil
   end
 
-  local is_image = line:match("🌄") ~= nil
-  local name
-  if is_image then
-    name = line:match("%[%d+%]%s*🌄%s*(.+)$")
-  else
-    name = line:match("%[%d+%]%s*(.+)$")
-  end
-
-  if not name then
+  local is_folder = rest:match("^📂") ~= nil
+  local is_image = rest:match("^🌄") ~= nil
+  local name = rest:gsub("^📂%s*", ""):gsub("^🌄%s*", "")
+  name = vim.trim(name)
+  if name == "" then
     return nil
   end
 
   return {
     note_id = note_id,
-    name = vim.trim(name),
+    name = name,
+    -- note_id からフォルダ部分を取り出す（直下なら ""）
+    folder = note_id:match("^(.*)/[^/]+$") or "",
+    is_folder = is_folder,
     is_image = is_image,
     text = line,
   }
 end
 
+-- `<フォルダ>/` の形の nb 引数（直下なら空文字）
+local function folder_arg(folder)
+  if not folder or folder == "" then
+    return ""
+  end
+  return " " .. vim.fn.shellescape(folder .. "/")
+end
+
 -- id -> 絶対パス の対応表を 1 コマンドで取得（プレビューの都度 `nb show` を
--- 叩かずに済ませるため）。`nb list --paths` は `[id] /abs/path.md` 形式。
-function M.list_paths()
-  local output = M.run_cmd("list --paths --no-color")
+-- 叩かずに済ませるため）。`nb list --paths` は `[id] /abs/path.md` 形式で、
+-- フォルダの行だけ `[id] 📂 /abs/dir` になるので絶対パスの部分だけ取る。
+function M.list_paths(folder)
+  local output = M.run_cmd("list --paths --no-color" .. folder_arg(folder))
   if not output then
     return {}
   end
   local map = {}
   for _, line in ipairs(output) do
-    local id, path = line:match("^%[(.-)%]%s+(.+)$")
+    local id, rest = line:match("^%[(.-)%]%s+(.+)$")
+    local path = rest and rest:match("(/.+)$")
     if id and path then
       map[id] = vim.trim(path)
     end
@@ -78,22 +89,62 @@ function M.list_paths()
   return map
 end
 
-function M.list_items()
-  local output = M.run_cmd("list --no-color")
+-- ノートの一覧。フォルダは中身を再帰的に展開して平らに並べる
+-- （`nb list` は直下しか出さないため、フォルダごとに 2 回 nb を呼ぶ）。
+function M.list_items(folder)
+  local output = M.run_cmd("list --no-color" .. folder_arg(folder))
   if not output then
     return nil
   end
 
-  local paths = M.list_paths()
+  local paths = M.list_paths(folder)
   local items = {}
   for _, line in ipairs(output) do
     local item = M.parse_list_item(line)
     if item then
-      item.file = paths[item.note_id]
-      table.insert(items, item)
+      if item.is_folder then
+        local sub = (item.folder ~= "" and (item.folder .. "/") or "")
+                    .. item.name
+        for _, child in ipairs(M.list_items(sub) or {}) do
+          table.insert(items, child)
+        end
+      else
+        item.file = paths[item.note_id]
+        table.insert(items, item)
+      end
     end
   end
   return items
+end
+
+-- フォルダの一覧（`notes`, `notes/sub` のような相対パス）。
+-- <leader>na / ノート移動の入力補完用。nb を呼ばずにディレクトリを走査する。
+function M.list_folders()
+  local root = M.get_nb_dir()
+  local folders = {}
+  local function walk(dir, prefix)
+    for name, kind in vim.fs.dir(dir) do
+      if kind == "directory" and not name:match("^%.") then
+        local rel = prefix .. name
+        table.insert(folders, rel)
+        walk(dir .. "/" .. name, rel .. "/")
+      end
+    end
+  end
+  walk(root, "")
+  table.sort(folders)
+  return folders
+end
+
+-- vim.ui.input の completion 用（`customlist,v:lua.require'config.nb'.complete_folder`）
+function M.complete_folder(arg_lead)
+  local result = {}
+  for _, f in ipairs(M.list_folders()) do
+    if vim.startswith(f, arg_lead) then
+      table.insert(result, f .. "/")
+    end
+  end
+  return result
 end
 
 function M.get_title(filepath)
@@ -117,7 +168,7 @@ function M.get_title(filepath)
 end
 
 function M.get_note_path(note_id)
-  local output = M.run_cmd("show --path " .. note_id)
+  local output = M.run_cmd("show --path " .. vim.fn.shellescape(note_id))
   if output and output[1] then
     return vim.trim(output[1])
   end
@@ -125,17 +176,28 @@ function M.get_note_path(note_id)
 end
 
 function M.delete_note(note_id)
-  local output = M.run_cmd("delete --force " .. note_id)
+  local output = M.run_cmd("delete --force " .. vim.fn.shellescape(note_id))
   return output ~= nil
 end
 
+-- title に `フォルダ/タイトル` と書くとそのフォルダに作る（なければ nb が作る）。
+-- `フォルダ/` だけならタイトルはタイムスタンプ。戻り値の id は `フォルダ/3` の形。
 function M.add_note(title)
   local timestamp = os.date("%Y%m%d%H%M%S")
-  local note_title = title and title ~= "" and title or
-                     os.date("%Y-%m-%d %H:%M:%S")
-  local escaped_title = note_title:gsub('"', '\\"')
-  local args = string.format('add --no-color --filename "%s.md" '..
-                             '--title "%s"', timestamp, escaped_title)
+  title = title and vim.trim(title) or ""
+  local folder = ""
+  local slash = title:match("^.*()/")
+  if slash then
+    folder = vim.trim(title:sub(1, slash - 1)):gsub("^/+", "")
+    title = vim.trim(title:sub(slash + 1))
+  end
+  local note_title = title ~= "" and title or os.date("%Y-%m-%d %H:%M:%S")
+  local args = string.format("add --no-color --filename %s --title %s",
+                             vim.fn.shellescape(timestamp .. ".md"),
+                             vim.fn.shellescape(note_title))
+  if folder ~= "" then
+    args = args .. " --folder " .. vim.fn.shellescape(folder)
+  end
 
   local output = M.run_cmd(args)
   if not output then
@@ -143,12 +205,32 @@ function M.add_note(title)
   end
 
   for _, line in ipairs(output) do
-    local note_id = line:match("%[(%d+)%]")
+    local note_id = line:match("^Added: %[(.-)%]")
     if note_id then
       return note_id
     end
   end
   return nil
+end
+
+-- ノートを別のフォルダへ移す。folder が空ならノートブック直下へ。
+function M.move_note(note_id, folder)
+  folder = vim.trim(folder or ""):gsub("^/+", ""):gsub("/+$", "")
+  local dest
+  if folder == "" then
+    local path = M.get_note_path(note_id)
+    local nb_name = (M.run_cmd("notebooks current") or {})[1]
+    if path == "" or not nb_name then
+      return false
+    end
+    dest = vim.trim(nb_name) .. ":" .. vim.fn.fnamemodify(path, ":t")
+  else
+    dest = folder .. "/"
+  end
+  local output = M.run_cmd(string.format("move --force %s %s",
+                                         vim.fn.shellescape(note_id),
+                                         vim.fn.shellescape(dest)))
+  return output ~= nil
 end
 
 function M.import_image(image_path, new_filename)
